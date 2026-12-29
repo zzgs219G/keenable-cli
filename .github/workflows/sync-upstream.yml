@@ -46,6 +46,8 @@ jobs:
 
       - name: Fast-forward main to upstream
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/keenableai/keenable-cli.git 2>/dev/null || true
@@ -54,16 +56,28 @@ jobs:
           before=$(git rev-parse HEAD)
           after=$(git rev-parse upstream/main)
           if [ "$before" = "$after" ]; then
-            echo "already at upstream main ($after), nothing to do"
-            exit 0
-          fi
-          if ! git merge --ff-only "$after"; then
+            echo "already at upstream main ($after); only syncing tags"
+          elif git merge --ff-only "$after"; then
+            git push origin main
+            echo "fast-forwarded main $before -> $after"
+            echo "### 已同步上游 main \`$before\` → \`$after\`" >> "$GITHUB_STEP_SUMMARY"
+          else
             echo "::warning:: fork main ($before) has diverged from upstream ($after); not auto-merging. Reconcile manually."
-            exit 0
           fi
-          git push origin main
           # 上游 tag 不在 fork 里自动出现（GitHub fork 不复制 tags / releases），
           # 这里把上游 tag 也推到 fork，让 android.yml 的 tag 触发能对上。
-          git push origin --tags
-          echo "fast-forwarded main $before -> $after"
-          echo "### 已同步上游 main \`$before\` → \`$after\`" >> "$GITHUB_STEP_SUMMARY"
+          # 新 tag 推上去（GITHUB_TOKEN 推的不触发 workflow）后，主动 dispatch
+          # android.yml 来构建——否则 fork 上的 tag 不会有 Android 产物。
+          git ls-remote --tags origin | awk '{print $2}' | sed 's#^refs/tags/##' | sort -u > /tmp/fork_tags.txt
+          git tag -l | sort -u > /tmp/upstream_tags.txt
+          new_tags=$(comm -13 /tmp/fork_tags.txt /tmp/upstream_tags.txt || true)
+          if [ -n "${new_tags:-}" ]; then
+            git push origin --tags
+            echo "$new_tags" | while read -r t; do
+              [ "$t" = "latest" ] && continue
+              echo "dispatching android.yml for $t"
+              gh workflow run android.yml --ref main -f tag="$t" || true
+            done
+          else
+            echo "no new upstream tags to push"
+          fi
