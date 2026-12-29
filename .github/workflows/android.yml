@@ -23,6 +23,10 @@
 # 镜像已预装 Android SDK + NDK（ANDROID_NDK_HOME 已设），直接用环境变量即可。
 name: Android (Termux)
 
+# run 的 displayTitle 会带上 tag（gh run list --json displayTitle），
+# sync-upstream.yml 靠它判断某个 tag 是否已经构建过。
+run-name: Android (Termux) ${{ inputs.tag }}
+
 on:
   workflow_dispatch:
     inputs:
