@@ -23,8 +23,9 @@ name: Sync upstream
 
 on:
   schedule:
-    # 每 3 小时整点后 17 分（避开 GitHub 整点的高峰）
-    - cron: '17 */3 * * *'
+    # 每天 8:17（UTC 00:17）一次。上游提 PR 勤，但发 tag 是另一回事：
+    # tag 只在正式发版时打，一天未必出一个。3 小时一次没必要。
+    - cron: '17 0 * * *'
   workflow_dispatch:
 
 permissions:
