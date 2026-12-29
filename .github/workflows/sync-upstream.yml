@@ -79,17 +79,19 @@ jobs:
           # 去重：用 android.yml 的 run 记录判断（run 的 displayTitle 是
           # `Android (Termux) v0.15.0` 这种，含 tag 名）。不再因为「最近 5 个」里
           # 已构建过的 tag 反复 dispatch。
+          # 去重：
+          #   ① 该 tag 的 Release 已存在（说明构建过并挂了产物）→ 跳过
+          #   ② 已有 displayTitle 含该 tag 的 run（成功/进行中）→ 跳过
+          #      android.yml 的 run-name 是 `Android (Termux) <tag>`。
           recent_runs=$(gh run list --workflow android.yml --limit 50 --json displayTitle,status,conclusion --repo "$GITHUB_REPOSITORY" 2>/dev/null || echo '[]')
           echo "recent android runs: $recent_runs"
           # 只处理最近 5 个上游 tag（老版本不补建）
           for t in $(git tag -l 'v*' --sort=-v:refname | head -5); do
-            # ① 该 tag 的 Release 已存在（说明构建过并挂了产物）→ 跳过
             if gh release view "$t" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               echo "release $t already exists on fork, skip"
               continue
             fi
-            # ② 已有成功/进行中的 run → 跳过（失败的不跳，允许下轮重试）
-            if echo "$recent_runs" | grep -F "\"Android (Termux) $t\"" | grep -qE '"status":"(in_progress|queued)"|"conclusion":"success"'; then
+            if echo "$recent_runs" | grep -F "\"displayTitle\":\"Android (Termux) $t\"" | grep -qE '"status":"(in_progress|queued)"|"conclusion":"success"'; then
               echo "android run already exists/succeeded for $t, skip"
               continue
             fi
