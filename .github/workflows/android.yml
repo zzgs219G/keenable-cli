@@ -1,0 +1,160 @@
+# Android（Termux）构建 —— 上游的 cargo-dist 不发 Android 目标，这里自己交叉编译。
+#
+# ── 为什么上游发行版里没有 Termux 能用的 ──
+# `dist-workspace.toml` 的 `targets` 只有 macOS / Linux(gnu+musl) / Windows 七个，
+# 没有 `aarch64-linux-android`。`aarch64-unknown-linux-gnu` 依赖 glibc、`musl-static`
+# 静态链接也照样调 Android bionic 里没有的 libc 符号 —— 在 Termux 上都跑不了。
+# 所以 Termux 版只能自己出。
+#
+# ── 产物 ──
+# `keenable-aarch64-linux-android.tar.gz` 内含 `keenable` 二进制与上游同样的 `man/`。
+# 推到：
+#   · 对应 `v*` tag 的 GitHub Release（没有 Release 就创建）
+#   · 若是 `workflow_dispatch`（无 tag），上传为 Actions artifact，不建 Release。
+#
+# Termux 用法：
+#   tar -xzf keenable-aarch64-linux-android.tar.gz -C ~/.local/bin --strip-components=1 keenable
+#   （tar.gz 只有一层目录，直接取二进制即可）
+#
+# ── 为什么不用 android-actions/setup-android 这类第三方 action ──
+# 上游的 Actions 策略白名单只允许 actions/* 与少数厂商；而 ubuntu-24.04 runner
+# 镜像已预装 Android SDK + NDK（ANDROID_NDK_HOME 已设），直接用环境变量即可。
+name: Android (Termux)
+
+on:
+  push:
+    tags:
+      - 'v*'          # 与上游 release.yml 的 tag 规则一致（v0.15.0 这种）
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建的 tag（如 v0.15.0）；留空则用触发的 ref（必须在 tag 上）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref_name }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build aarch64-linux-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TARGET: aarch64-linux-android
+      # Termux 的 minSdk 是 24；NDK 的 clang 包装器按 API 级别分文件。
+      ANDROID_API: "24"
+    steps:
+      - name: Resolve tag
+        id: ref
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+            # 手动指定 tag 时，checkout 必须切到它
+            ref="refs/tags/$tag"
+          else
+            tag="$REF_NAME"
+            ref="$GITHUB_REF"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error:: tag '$tag' 不是 vX.Y.Z 形式；android.yml 只构建发布 tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Install Rust target
+        run: rustup target add aarch64-linux-android
+
+      - name: Configure Cargo linker for Android
+        run: |
+          set -euo pipefail
+          # runner 镜像预装 NDK 27.3，位置在 $ANDROID_NDK_HOME；若缺失则报错而不是默默用错
+          [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ] || {
+            echo "::error::ANDROID_NDK_HOME 未设置或不存在：runner 镜像里应预装 NDK"
+            exit 1
+          }
+          toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$toolchain/aarch64-linux-android${ANDROID_API}-clang"
+          [ -x "$clang" ] || { echo "::error::找不到 $clang"; exit 1; }
+          # 用 printf 而非 heredoc：YAML 块标量里的 heredoc 正文会带块缩进写进 TOML
+          printf '[target.aarch64-linux-android]\nlinker = "%s"\n' "$clang" >> ~/.cargo/config.toml
+          # cc crate（ring/aws-lc 等 C 依赖）需要 CC_/AR_ 环境变量
+          {
+            echo "CC_aarch64_linux_android=$clang"
+            echo "AR_aarch64_linux_android=$toolchain/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-${{ steps.ref.outputs.tag }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-
+
+      - name: Build
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: Package
+        id: pkg
+        shell: bash
+        env:
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/keenable"
+          [ -f "$bin" ] || { echo "::error::构建产物不存在：$bin"; exit 1; }
+          stage="dist/keenable-${TARGET}"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp "$bin" "$stage/keenable"
+          strip "$stage/keenable" 2>/dev/null || true
+          # 与上游 release 包一致：附上 man 页
+          [ -d man ] && cp -r man "$stage/"
+          archive="dist/keenable-${TAG}-${TARGET}.tar.gz"
+          tar -C dist -czf "$archive" "keenable-${TARGET}"
+          sha256sum "$archive" > "${archive}.sha256"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: keenable-${{ steps.ref.outputs.tag }}-${{ env.TARGET }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+      - name: Attach to GitHub Release
+        if: github.event_name == 'push' || inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
+        run: |
+          set -euo pipefail
+          # gh 是 runner 预装的；不用第三方 action（上游 Actions 白名单只放 actions/*）
+          # 上游 release.yml 在 tag push 时可能同时在建 Release（cargo-dist），这里
+          # 用 upload --clobber 兼容两种顺序：已存在则补附件，否则先建再传。
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes "Android (Termux) build for $TAG"
+          fi
+          gh release upload "$TAG" "$ARCHIVE" "${ARCHIVE}.sha256" --clobber
+          echo "attached ${ARCHIVE} to release $TAG"
